@@ -5,6 +5,14 @@
 * Decay-file parsing and validation:
   - Reject decay modes with a negative branching fraction as a parse error.
   - Speed up parsing of large decay files.
+  - Speed up `DecFileParser.build_decay_chains` when `minimum_effective_bf` is
+    set, and fixed treating daughters with empty decay table as stable instead
+    of invalidating.
+* New API:
+  - Added `decaylanguage.decay_chain_to_dataframe` (and `DecayChain.to_dataframe`) to tabulate a decay chain as a `pandas.DataFrame`.
+  - Added `DecFileParser.build_decay_chains_to_inclusive_particles` and
+    `DecFileParser.build_decay_chains_to_specific_particles` to build only the
+    decay chains that produce particles of interest.
 * Dependencies:
   - Require dependency on ``Particle`` >= 1.1.0
     to pick up the PDG ID scheme changes for tetraquarks and pentaquarks.
