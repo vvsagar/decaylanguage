@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+* New API:
+  - Added `DecFileParser.build_decay_chains_to_specific_particles` to build decay chains matching an exact final state.
+
 ## Version 1.2.0 (2026-12-16)
 
 * New API:
