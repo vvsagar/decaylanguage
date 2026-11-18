@@ -5,6 +5,12 @@
 * Decay-file parsing and validation:
   - Reject decay modes with a negative branching fraction as a parse error.
   - Speed up parsing of large decay files.
+  - Speed up building decay chains when `minimum_effective_bf` is set.
+  - Fixed treating daughters with empty decay table as stable instead
+    of invalidating.
+  - Added `DecFileParser.build_decay_chains_to_inclusive_particles` and
+    `DecFileParser.build_decay_chains_to_specific_particles` to build only the
+    decay chains that produce particles of interest.
 * New API:
   - Added `decaylanguage.decay_chain_to_dataframe` (and `DecayChain.to_dataframe`) to tabulate a decay chain as a `pandas.DataFrame`.
 * Dependencies:
