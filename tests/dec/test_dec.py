@@ -2466,3 +2466,143 @@ Enddecay
     first["D0"][0]["fs"].append("extra")
     second = p.build_decay_chains_to_specific_particles("D0", ["K-", "pi+"])
     assert second["D0"][0]["fs"] == ["K-", "pi+"]
+
+
+def test_build_decay_chains_to_inclusive_particles_direct_and_deep() -> None:
+    p = DecFileParser.from_string(
+        """Decay B+
+0.5     D0    pi+   PHSP;
+0.5     K-    pi+   pi+   PHSP;
+Enddecay
+
+Decay D0
+1.0     K-    pi+   PHSP;
+Enddecay
+"""
+    )
+    p.parse()
+
+    res = p.build_decay_chains_to_inclusive_particles("B+", ["K-"])
+    assert len(res["B+"]) == 2
+    assert res["B+"][0]["fs"] == [
+        {
+            "D0": [
+                {
+                    "bf": 1.0,
+                    "fs": ["K-", "pi+"],
+                    "model": "PHSP",
+                    "model_params": "",
+                }
+            ]
+        },
+        "pi+",
+    ]
+    # Direct match stops without expanding daughters
+    assert res["B+"][1]["fs"] == ["K-", "pi+", "pi+"]
+
+
+def test_build_decay_chains_to_inclusive_particles_sibling_branches() -> None:
+    p = DecFileParser.from_string(
+        """Decay B0
+1.0     D0    anti-D0   PHSP;
+Enddecay
+
+Decay D0
+1.0     K-    pi+   PHSP;
+Enddecay
+
+Decay anti-D0
+0.5     K-    pi+   PHSP;
+0.5     K+    pi-   PHSP;
+Enddecay
+"""
+    )
+    p.parse()
+
+    res = p.build_decay_chains_to_inclusive_particles("B0", ["K-"])
+    fs_list = (
+        [m["fs"] for m in res["B+"]] if "B+" in res else [m["fs"] for m in res["B0"]]
+    )
+    assert sorted(fs_list, key=lambda fs: isinstance(fs[0], str)) == [
+        [
+            {
+                "D0": [
+                    {
+                        "bf": 1.0,
+                        "fs": ["K-", "pi+"],
+                        "model": "PHSP",
+                        "model_params": "",
+                    }
+                ]
+            },
+            "anti-D0",
+        ],
+        [
+            "D0",
+            {
+                "anti-D0": [
+                    {
+                        "bf": 0.5,
+                        "fs": ["K-", "pi+"],
+                        "model": "PHSP",
+                        "model_params": "",
+                    }
+                ]
+            },
+        ],
+    ]
+
+
+def test_build_decay_chains_to_inclusive_particles_target_with_decays() -> None:
+    p = DecFileParser.from_string(
+        """Decay B0
+1.0     D0    anti-D0   PHSP;
+Enddecay
+
+Decay D0
+1.0     K-    pi+   PHSP;
+Enddecay
+
+Decay anti-D0
+1.0     K-    pi+   PHSP;
+Enddecay
+"""
+    )
+    p.parse()
+
+    res = p.build_decay_chains_to_inclusive_particles("B0", ["D0", "K-"])
+    fs_list = [m["fs"] for m in res["B0"]]
+    # D0 can be kept unexpanded while anti-D0 supplies K-, or D0 itself can
+    # supply both D0 (intermediate) and K- (daughter).
+    assert any(fs[0] == "D0" and isinstance(fs[1], dict) for fs in fs_list)
+    assert any(isinstance(fs[0], dict) and fs[1] == "anti-D0" for fs in fs_list)
+
+
+def test_build_decay_chains_to_inclusive_particles_cycle_and_errors() -> None:
+    p = DecFileParser.from_string(
+        """Decay A
+1.0     B     pi+   PHSP;
+Enddecay
+
+Decay B
+1.0     A     pi-   PHSP;
+Enddecay
+"""
+    )
+    p.parse()
+
+    with pytest.raises(ValueError, match="Cycle detected in decay chain: A -> B -> A"):
+        p.build_decay_chains_to_inclusive_particles("A", ["K-"])
+
+    with pytest.raises(DecayNotFound):
+        p.build_decay_chains_to_inclusive_particles("C", ["K-"])
+
+    with pytest.raises(TypeError):
+        p.build_decay_chains_to_inclusive_particles("A", "K-")  # type: ignore[arg-type]
+
+    with pytest.raises(TypeError):
+        p.build_decay_chains_to_inclusive_particles(
+            "A",
+            ["K-"],
+            stable_particles="B",  # type: ignore[arg-type]
+        )

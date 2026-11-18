@@ -1723,6 +1723,257 @@ Continuing but be warned of possible side effects ..."""
 
         return _recurse(mother)
 
+    def build_decay_chains_to_inclusive_particles(
+        self,
+        mother: str,
+        final_state_particles: Iterable[str],
+        stable_particles: Iterable[str] = (),
+        minimum_step_bf: float | None = None,
+    ) -> dict[str, list[DecayModeDict]]:
+        """
+        Build decay chains leading to a set of inclusive final particles.
+
+        This method finds all decay chains from the given mother particle that contain
+        *all* of the specified final particles somewhere in the decay
+        chain, at any level: they may be direct daughters, intermediate particles,
+        or appear in different daughter branches. Multiplicities matter: a particle
+        listed twice must occur at least twice in the chain. Other particles may
+        also be present; unlike :meth:`build_decay_chains_to_specific_particles`, the
+        chain's final state need not consist of exactly the requested final particles. As
+        soon as all final particles (with their multiplicities) are found as direct daughters,
+        the search stops there for that mode: the matching mode is returned with
+        its (unexpanded) daughters.
+
+        Parameters
+        ----------
+        mother : str
+            The mother particle name.
+        final_state_particles : iterable of str
+            The final-state particle(s) to search for. Multiplicities matter
+            (see above).
+        stable_particles : iterable of str, optional
+            Particles to consider as stable (stop the decay chain there).
+        minimum_step_bf : float or None, optional, default=None
+            Minimum branching fraction required at every decay step. Modes with
+            a branching fraction less than or equal to this value are dropped
+            and not descended into. If ``None``, no per-step BF cut is applied.
+
+        Returns
+        -------
+        dict
+            A dictionary mapping the mother particle name to a list of
+            matching decay modes with their branching fractions, final states,
+            and model information.
+
+        Raises
+        ------
+        DecayNotFound
+            If no decays are defined for ``mother`` in the parsed file.
+        TypeError
+            If ``final_state_particles`` or ``stable_particles`` is a string or
+            not an iterable of strings.
+        ValueError
+            If the decay chain contains a cycle.
+        """
+        if isinstance(final_state_particles, (str, bytes, bytearray)):
+            raise TypeError(
+                "final_state_particles must be an iterable of particle names, "
+                f"got {final_state_particles!r}"
+            )
+        if isinstance(stable_particles, (str, bytes, bytearray)):
+            raise TypeError(
+                "stable_particles must be an iterable of particle names, "
+                f"got {stable_particles!r}"
+            )
+
+        final_state_particles_tuple = tuple(final_state_particles)
+        # Distinct targets in order of first appearance, and how many
+        # occurrences of each are required.
+        targets = tuple(dict.fromkeys(final_state_particles_tuple))
+        target_index = {name: i for i, name in enumerate(targets)}
+        needed_counts = tuple(
+            final_state_particles_tuple.count(name) for name in targets
+        )
+        stable_set = frozenset(stable_particles)
+
+        # Particle names currently being expanded, in recursion order. A
+        # daughter already on this stack means the .dec file contains a
+        # cycle, which would otherwise recurse forever. Completed (cached)
+        # subtrees are no longer on the stack, so shared daughters are fine.
+        in_progress: list[str] = []
+
+        def _add_counts(
+            counts: tuple[int, ...], extra: tuple[int, ...]
+        ) -> tuple[int, ...]:
+            # Component-wise sum, capped at the requested multiplicities:
+            # occurrences beyond the requested ones are allowed, so counts
+            # only need to distinguish "found k of the required n".
+            return tuple(
+                min(needed, found + more)
+                for needed, found, more in zip(
+                    needed_counts, counts, extra, strict=True
+                )
+            )
+
+        empty_counts = tuple(0 for _ in targets)
+
+        if not targets:
+            # No particle is requested, so no chain is selected (and a direct
+            # "all of nothing" match must not return every mode).
+            self._find_decay_modes(mother)  # trigger the usual DecayNotFound
+            return {mother: []}
+
+        def _step_daughter(
+            combos: dict[tuple[int, ...], list[list[str | DecayChainDict]]],
+            daughter: str,
+        ) -> dict[tuple[int, ...], list[list[str | DecayChainDict]]]:
+            daughter_counts = [0] * len(targets)
+            if daughter in target_index:
+                daughter_counts[target_index[daughter]] = 1
+            daughter_counts_tuple = tuple(daughter_counts)
+
+            expanded: dict[tuple[int, ...], DecayChainDict] = {}
+            if daughter not in stable_set:
+                if daughter in in_progress:
+                    cycle = " -> ".join([*in_progress, daughter])
+                    raise ValueError(f"Cycle detected in decay chain: {cycle}")
+                try:
+                    sub_chains = _cached_recurse_raw(daughter)
+                except DecayNotFound:
+                    sub_chains = {}
+                for sub_counts, sub_modes in sub_chains.items():
+                    expanded[sub_counts] = {daughter: sub_modes}
+
+            new_combos: dict[tuple[int, ...], list[list[str | DecayChainDict]]] = {}
+            for counts, choices_list in combos.items():
+                # Always allow leaving the daughter unexpanded (e.g. when
+                # another branch supplies the remaining targets, or when this
+                # daughter itself is a target). Once all targets are found, do
+                # not expand further daughters.
+                new_combos.setdefault(
+                    _add_counts(counts, daughter_counts_tuple), []
+                ).extend([*choices, daughter] for choices in choices_list)
+                if not expanded or counts == needed_counts:
+                    continue
+                for sub_counts, sub_chain in expanded.items():
+                    new_combos.setdefault(
+                        _add_counts(
+                            _add_counts(counts, daughter_counts_tuple),
+                            sub_counts,
+                        ),
+                        [],
+                    ).extend([*choices, sub_chain] for choices in choices_list)
+            return new_combos
+
+        # For each particle, compute -- for every count vector over the target
+        # FSPs -- the decay modes of that particle whose chain contains at
+        # least that many occurrences of each target somewhere (direct
+        # daughters, intermediates, or deeper). The count vectors are the
+        # state of a small DP over the daughters of each mode: combining a
+        # mode's daughters adds their count vectors (capped), so targets
+        # split across different branches or levels are handled, and
+        # particles beyond the requested ones are allowed. Only non-zero
+        # count vectors are kept, since a daughter is only expanded when its
+        # sub-chain actually contains a requested particle.
+        #
+        # Results depend only on the particle name. Share cached subtrees
+        # during the search and copy them only when building the public result.
+        @cache
+        def _cached_recurse_raw(
+            p_name: str,
+        ) -> dict[tuple[int, ...], list[DecayModeDict]]:
+            in_progress.append(p_name)
+            try:
+                combined: dict[tuple[int, ...], list[DecayModeDict]] = {}
+                for dm in self._find_decay_modes(p_name):
+                    if (
+                        minimum_step_bf is not None
+                        and get_branching_fraction(dm) <= minimum_step_bf
+                    ):
+                        continue
+
+                    # Only extract model details once a mode contributes a match.
+                    daughters = get_final_state_particle_names(dm)
+                    # All the FSPs (with multiplicities) are already direct
+                    # daughters: stop there and return the mode unexpanded.
+                    direct_counts_list = list(empty_counts)
+                    for daughter in daughters:
+                        if daughter in target_index:
+                            direct_counts_list[target_index[daughter]] += 1
+                    direct_counts = tuple(direct_counts_list)
+                    if all(
+                        found >= needed
+                        for found, needed in zip(
+                            direct_counts, needed_counts, strict=True
+                        )
+                    ):
+                        d = self._decay_mode_details(dm, display_photos_keyword=False)
+                        combined.setdefault(needed_counts, []).append(d)
+                        continue
+
+                    # All ways to choose, per daughter, how it contributes to the
+                    # count vector found so far. A daughter is expanded whenever
+                    # one of its sub-chains contains a requested particle; all
+                    # its sub-modes with a given count vector are grouped
+                    # together, so picking any of them contributes at least
+                    # that count vector.
+                    combos: dict[tuple[int, ...], list[list[str | DecayChainDict]]] = {
+                        empty_counts: [[]]
+                    }
+                    for daughter in daughters:
+                        combos = _step_daughter(combos, daughter)
+                        if not combos:
+                            break
+
+                    combos.pop(empty_counts, None)
+                    if not combos:
+                        continue
+                    d = self._decay_mode_details(dm, display_photos_keyword=False)
+                    for counts, choices_list in combos.items():
+                        for choices in choices_list:
+                            combined.setdefault(counts, []).append(
+                                DecayModeDict(
+                                    bf=d["bf"],
+                                    fs=choices,
+                                    model=d["model"],
+                                    model_params=d["model_params"],
+                                )
+                            )
+            finally:
+                in_progress.pop()
+            return combined
+
+        def _materialize(modes: Iterable[DecayModeDict]) -> list[DecayModeDict]:
+            # Copy each occurrence independently, even when it shares a cached
+            # subtree with another daughter. The returned tree is mutable.
+            result = []
+            for mode in modes:
+                fs = [
+                    daughter
+                    if isinstance(daughter, str)
+                    else {
+                        name: _materialize(sub_modes)
+                        for name, sub_modes in daughter.items()
+                    }
+                    for daughter in mode["fs"]
+                ]
+                params = mode["model_params"]
+                if not isinstance(params, str):
+                    params = list(params)
+                result.append(
+                    DecayModeDict(
+                        bf=mode["bf"],
+                        fs=fs,
+                        model=mode["model"],
+                        model_params=params,
+                    )
+                )
+            return result
+
+        modes = _cached_recurse_raw(mother).get(needed_counts, [])
+        _cached_recurse_raw.cache_clear()
+        return {mother: _materialize(modes)}
+
     def build_decay_chains_to_specific_particles(
         self,
         mother: str,
