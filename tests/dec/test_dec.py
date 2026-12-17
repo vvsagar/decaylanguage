@@ -2201,3 +2201,268 @@ def test_model_name_case_insensitive_matches_longest():
     grammar = "start: MODEL_NAME\nMODEL_NAME: /MODEL_NAME_PLACEHOLDER/i\n"
     parser = _build_lark_parser(grammar, "lalr", "auto", ("A", "aA"))
     assert parser.parse("Aa").children == [Token("MODEL_NAME", "Aa")]
+
+
+def test_build_decay_chains_to_specific_particles_basic() -> None:
+    p = DecFileParser.from_string(
+        """Decay D*+
+0.677   D0    pi+   VSS;
+0.307   D+    pi0   VSS;
+Enddecay
+
+Decay D0
+0.0395  K-    pi+   PHSP;
+0.014   K-    pi+   pi0   PHSP;
+Enddecay
+
+Decay D+
+0.09    K-    pi+   pi+   PHSP;
+Enddecay
+"""
+    )
+    p.parse()
+
+    assert p.build_decay_chains_to_specific_particles("D*+", ["K-", "pi+", "pi+"]) == {
+        "D*+": [
+            {
+                "bf": 0.677,
+                "fs": [
+                    {
+                        "D0": [
+                            {
+                                "bf": 0.0395,
+                                "fs": ["K-", "pi+"],
+                                "model": "PHSP",
+                                "model_params": "",
+                            }
+                        ]
+                    },
+                    "pi+",
+                ],
+                "model": "VSS",
+                "model_params": "",
+            }
+        ]
+    }
+
+
+def test_build_decay_chains_to_specific_particles_multi_branch() -> None:
+    p = DecFileParser.from_string(
+        """Decay B0
+0.5     D*+   D*-   SVV_HELAMP;
+0.5     D+    D-    PHSP;
+Enddecay
+
+Decay D*+
+1.0     D0    pi+   VSS;
+Enddecay
+
+Decay D*-
+1.0     anti-D0  pi-   VSS;
+Enddecay
+
+Decay D0
+1.0     K-    pi+   PHSP;
+Enddecay
+
+Decay anti-D0
+1.0     K+    pi-   PHSP;
+Enddecay
+"""
+    )
+    p.parse()
+
+    result = p.build_decay_chains_to_specific_particles(
+        "B0", ["K-", "pi+", "pi+", "K+", "pi-", "pi-"]
+    )
+    assert len(result["B0"]) == 1
+    assert result["B0"][0]["bf"] == 0.5
+    assert result["B0"][0]["fs"] == [
+        {
+            "D*+": [
+                {
+                    "bf": 1.0,
+                    "fs": [
+                        {
+                            "D0": [
+                                {
+                                    "bf": 1.0,
+                                    "fs": ["K-", "pi+"],
+                                    "model": "PHSP",
+                                    "model_params": "",
+                                }
+                            ]
+                        },
+                        "pi+",
+                    ],
+                    "model": "VSS",
+                    "model_params": "",
+                }
+            ]
+        },
+        {
+            "D*-": [
+                {
+                    "bf": 1.0,
+                    "fs": [
+                        {
+                            "anti-D0": [
+                                {
+                                    "bf": 1.0,
+                                    "fs": ["K+", "pi-"],
+                                    "model": "PHSP",
+                                    "model_params": "",
+                                }
+                            ]
+                        },
+                        "pi-",
+                    ],
+                    "model": "VSS",
+                    "model_params": "",
+                }
+            ]
+        },
+    ]
+
+
+def test_build_decay_chains_to_specific_particles_multiplicity() -> None:
+    p = DecFileParser.from_string(
+        """Decay rho0
+1.0     pi+   pi-   VSS;
+Enddecay
+
+Decay eta
+0.5     pi+   pi-   pi0   PHSP;
+0.5     pi+   pi+   pi-   pi-   PHSP;
+Enddecay
+"""
+    )
+    p.parse()
+
+    assert p.build_decay_chains_to_specific_particles(
+        "rho0", ["pi+", "pi+", "pi-"]
+    ) == {"rho0": []}
+    res = p.build_decay_chains_to_specific_particles(
+        "eta", ["pi+", "pi+", "pi-", "pi-"]
+    )
+    assert len(res["eta"]) == 1
+    assert res["eta"][0]["fs"] == ["pi+", "pi+", "pi-", "pi-"]
+
+
+def test_build_decay_chains_to_specific_particles_iterable_and_stable() -> None:
+    p = DecFileParser.from_string(
+        """Decay D*+
+1.0     D0    pi+   VSS;
+Enddecay
+
+Decay D0
+1.0     K-    pi+   PHSP;
+Enddecay
+
+Decay pi0
+1.0     gamma gamma PHSP;
+Enddecay
+"""
+    )
+    p.parse()
+
+    assert p.build_decay_chains_to_specific_particles("pi0", ["pi0"]) == {"pi0": []}
+    assert p.build_decay_chains_to_specific_particles(
+        "D*+", ["D0", "pi+"], stable_particles=["D0"]
+    ) == {
+        "D*+": [
+            {
+                "bf": 1.0,
+                "fs": ["D0", "pi+"],
+                "model": "VSS",
+                "model_params": "",
+            }
+        ]
+    }
+    # Generator iterable is accepted
+    assert p.build_decay_chains_to_specific_particles(
+        "D0", (x for x in ("K-", "pi+"))
+    ) == {
+        "D0": [
+            {
+                "bf": 1.0,
+                "fs": ["K-", "pi+"],
+                "model": "PHSP",
+                "model_params": "",
+            }
+        ]
+    }
+
+
+@pytest.mark.parametrize(
+    "bad_input",
+    [123, "pi0", b"", b"pi+", bytearray(b"pi+")],
+)
+def test_build_decay_chains_to_specific_particles_invalid_inputs(
+    bad_input: object,
+) -> None:
+    p = DecFileParser.from_string(
+        """Decay D0
+1.0     K-    pi+   PHSP;
+Enddecay
+"""
+    )
+    p.parse()
+
+    with pytest.raises(TypeError):
+        p.build_decay_chains_to_specific_particles("D0", bad_input)  # type: ignore[arg-type]
+
+    with pytest.raises(TypeError):
+        p.build_decay_chains_to_specific_particles(
+            "D0",
+            ["K-", "pi+"],
+            stable_particles=bad_input,  # type: ignore[arg-type]
+        )
+
+
+def test_build_decay_chains_to_specific_particles_minimum_step_bf() -> None:
+    p = DecFileParser.from_string(
+        """Decay D0
+0.5     K-    pi+   PHSP;
+0.2     K-    pi+   PHSP;
+Enddecay
+"""
+    )
+    p.parse()
+
+    assert (
+        len(
+            p.build_decay_chains_to_specific_particles(
+                "D0", ["K-", "pi+"], minimum_step_bf=None
+            )["D0"]
+        )
+        == 2
+    )
+    # Modes with bf <= minimum_step_bf are skipped
+    res = p.build_decay_chains_to_specific_particles(
+        "D0", ["K-", "pi+"], minimum_step_bf=0.2
+    )
+    assert [m["bf"] for m in res["D0"]] == [0.5]
+    assert p.build_decay_chains_to_specific_particles(
+        "D0", ["K-", "pi+"], minimum_step_bf=0.5
+    ) == {"D0": []}
+
+
+def test_build_decay_chains_to_specific_particles_unknown_mother_and_mutability() -> (
+    None
+):
+    p = DecFileParser.from_string(
+        """Decay D0
+1.0     K-    pi+   PHSP;
+Enddecay
+"""
+    )
+    p.parse()
+
+    with pytest.raises(DecayNotFound):
+        p.build_decay_chains_to_specific_particles("B+", ["K-", "pi+"])
+
+    first = p.build_decay_chains_to_specific_particles("D0", ["K-", "pi+"])
+    first["D0"][0]["fs"].append("extra")
+    second = p.build_decay_chains_to_specific_particles("D0", ["K-", "pi+"])
+    assert second["D0"][0]["fs"] == ["K-", "pi+"]

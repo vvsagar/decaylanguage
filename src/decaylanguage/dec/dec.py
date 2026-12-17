@@ -59,7 +59,7 @@ from particle.converters import PDG2EvtGenNameMap
 from particle.exceptions import MatchingIDNotFound
 
 from .. import data
-from ..decay.decay import DecayModeDict, _expand_decay_modes
+from ..decay.decay import DecayChainDict, DecayModeDict, _expand_decay_modes
 from ..utils import charge_conjugate_name, evtgen_name_is_particle
 from .enums import PhotosEnum, known_decay_models
 
@@ -1722,6 +1722,218 @@ Continuing but be warned of possible side effects ..."""
             return copy.deepcopy(raw_result)
 
         return _recurse(mother)
+
+    def build_decay_chains_to_specific_particles(
+        self,
+        mother: str,
+        final_state_particles: Iterable[str],
+        stable_particles: Iterable[str] = (),
+        minimum_step_bf: float | None = None,
+    ) -> dict[str, list[DecayModeDict]]:
+        """
+        Build decay chains whose stable final state is exactly ``final_state_particles``.
+
+        This method requires
+        the requested particles to account for the complete final state.
+        Daughter particles may contribute any part of the requested multiset,
+        and the remaining particles are searched for in the other daughters. This
+        makes the search correct for genuinely multi-body matches, for example
+        ``B -> D* D*`` where each ``D*`` supplies part of the final state.
+
+        Parameters
+        ----------
+        mother : str
+            Input mother particle name.
+        final_state_particles : iterable of str
+            Final-state particles to search for. Multiplicities matter.
+        stable_particles : iterable of str, optional
+            Additional particles to treat as stable. They must appear in
+            ``final_state_particles`` to be part of a valid chain.
+        minimum_step_bf : float or None, optional, default=None
+            Modes at any level with a branching fraction less than or equal to
+            this value are skipped. If ``None``, no per-step BF cut is applied.
+
+        Returns
+        -------
+        dict
+            ``{mother: [decay mode dicts]}`` in the same format as
+            :meth:`build_decay_chains`.
+
+        Raises
+        ------
+        DecayNotFound
+            If no decays are defined for ``mother`` in the parsed file.
+        TypeError
+            If ``final_state_particles`` or ``stable_particles`` is a string or
+            not an iterable of strings.
+        """
+        if isinstance(final_state_particles, (str, bytes, bytearray)):
+            raise TypeError(
+                "final_state_particles must be an iterable of particle names, "
+                f"got {final_state_particles!r}"
+            )
+        if isinstance(stable_particles, (str, bytes, bytearray)):
+            raise TypeError(
+                "stable_particles must be an iterable of particle names, "
+                f"got {stable_particles!r}"
+            )
+
+        needed_key = tuple(sorted(final_state_particles))
+        targets = set(needed_key)
+
+        # Final-state particles are treated as stable
+        stable_set = targets | set(stable_particles)
+
+        def _is_submultiset(sub: tuple[str, ...], items: tuple[str, ...]) -> bool:
+            """Whether ``sub`` is a sub-multiset of ``items``; both are sorted."""
+            i = 0
+            for item in items:
+                if i == len(sub):
+                    break
+                if sub[i] == item:
+                    i += 1
+                elif sub[i] < item:
+                    return False
+            return i == len(sub)
+
+        def _remove_submultiset(
+            items: tuple[str, ...], sub: tuple[str, ...]
+        ) -> tuple[str, ...]:
+            """Remove one occurrence of each entry of ``sub`` from ``items``."""
+            result: list[str] = []
+            i = 0
+            for item in items:
+                if i < len(sub) and sub[i] == item:
+                    i += 1
+                else:
+                    result.append(item)
+            return tuple(result)
+
+        @cache
+        def _final_states(p_name: str) -> tuple[tuple[str, ...], ...]:
+            """Return reachable final-state multisets that fit the requested final particles."""
+            if p_name in stable_set:
+                return ((p_name,),) if p_name in targets else ()
+
+            try:
+                modes = self._find_decay_modes(p_name)
+            except DecayNotFound:
+                # An implicitly stable particle not in the requested FSPs cannot match.
+                return ()
+
+            states: set[tuple[str, ...]] = set()
+
+            for dm in modes:
+                if (
+                    minimum_step_bf is not None
+                    and get_branching_fraction(dm) <= minimum_step_bf
+                ):
+                    continue
+
+                combinations: set[tuple[str, ...]] = {()}
+                for daughter in get_final_state_particle_names(dm):
+                    daughter_states = _final_states(daughter)
+                    # Adding more daughters cannot make an invalid multiset fit.
+                    next_states: set[tuple[str, ...]] = set()
+                    for left in combinations:
+                        for right in daughter_states:
+                            if len(left) + len(right) > len(needed_key):
+                                continue
+                            state = tuple(sorted(left + right))
+                            if _is_submultiset(state, needed_key):
+                                next_states.add(state)
+                    combinations = next_states
+                    if not combinations:
+                        break
+
+                states.update(combinations)
+
+            return tuple(sorted(states))
+
+        def _assign_daughters(
+            daughters: list[str], remaining: tuple[str, ...]
+        ) -> list[list[str | DecayChainDict]]:
+            """Return all ways to distribute ``remaining`` over ``daughters``."""
+            results: list[list[str | DecayChainDict]] = []
+            current: list[str | DecayChainDict] = []
+
+            def _walk(index: int, needed: tuple[str, ...]) -> None:
+                if index == len(daughters):
+                    if not needed:
+                        results.append(current.copy())
+                    return
+
+                name = daughters[index]
+
+                # A daughter that is itself requested is taken as final. It is
+                # not decayed further, even if the .dec file defines decays.
+                if name in needed:
+                    rest = list(needed)
+                    rest.remove(name)
+                    current.append(name)
+                    _walk(index + 1, tuple(rest))
+                    current.pop()
+                    return
+
+                if name in stable_set:
+                    return
+
+                for final_state in _final_states(name):
+                    if not _is_submultiset(final_state, needed):
+                        continue
+
+                    sub_chains = _find_raw(name, final_state)
+                    if not sub_chains:
+                        continue
+
+                    current.append({name: list(sub_chains)})
+                    _walk(index + 1, _remove_submultiset(needed, final_state))
+                    current.pop()
+
+            _walk(0, remaining)
+            return results
+
+        @cache
+        def _find_raw(
+            p_name: str, needed: tuple[str, ...]
+        ) -> tuple[DecayModeDict, ...]:
+            try:
+                modes = self._find_decay_modes(p_name)
+            except DecayNotFound:
+                return ()
+
+            matched: list[DecayModeDict] = []
+
+            for dm in modes:
+                if (
+                    minimum_step_bf is not None
+                    and get_branching_fraction(dm) <= minimum_step_bf
+                ):
+                    continue
+
+                assignments = _assign_daughters(
+                    get_final_state_particle_names(dm), needed
+                )
+                if not assignments:
+                    continue
+
+                d = self._decay_mode_details(dm, display_photos_keyword=False)
+                for fs in assignments:
+                    matched.append(
+                        DecayModeDict(
+                            bf=d["bf"],
+                            fs=fs,
+                            model=d["model"],
+                            model_params=d["model_params"],
+                        )
+                    )
+
+            return tuple(matched)
+
+        # Trigger the usual DecayNotFound for an unknown mother.
+        self._find_decay_modes(mother)
+
+        return {mother: copy.deepcopy(list(_find_raw(mother, needed_key)))}
 
     def __repr__(self) -> str:
         if self._parsed_dec_file is not None:
